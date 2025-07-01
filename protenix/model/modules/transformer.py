@@ -35,7 +35,7 @@ from protenix.model.utils import (
 )
 from protenix.openfold_local.model.primitives import LayerNorm
 from protenix.openfold_local.utils.checkpointing import checkpoint_blocks
-
+from omegaconf import OmegaConf
 
 class AttentionPairBias(nn.Module):
     """
@@ -593,17 +593,7 @@ class AtomAttentionEncoder(nn.Module):
 
     def __init__(
         self,
-        has_coords: bool,
-        c_token: int,  # 384 or 768
-        c_atom: int = 128,
-        c_atompair: int = 16,
-        c_s: int = 384,
-        c_z: int = 128,
-        n_blocks: int = 3,
-        n_heads: int = 4,
-        n_queries: int = 32,
-        n_keys: int = 128,
-        blocks_per_ckpt: Optional[int] = None,
+        cfg
     ) -> None:
         """
         Args:
@@ -620,23 +610,23 @@ class AtomAttentionEncoder(nn.Module):
                 checkpoints, and trades memory for speed. If None, no checkpointing
                 is performed.
         """
+
         super(AtomAttentionEncoder, self).__init__()
-        self.has_coords = has_coords
-        self.c_atom = c_atom
-        self.c_atompair = c_atompair
-        self.c_token = c_token
-        self.c_s = c_s
-        self.c_z = c_z
-        self.n_queries = n_queries
-        self.n_keys = n_keys
+        self.has_s_z = cfg.has_s_z
+        self.c_atom = cfg.c_atom
+        self.c_atompair = cfg.c_atompair
+        self.c_token = cfg.c_token
+        self.c_s = cfg.c_s
+        self.c_z = cfg.c_z
+        self.n_queries = cfg.n_queries
+        self.n_keys = cfg.n_keys
         self.local_attention_method = "local_cross_attention"
 
         self.input_feature = {
             # "ref_pos": 3,
             # "ref_charge": 1,
-            "ref_mask": 1,
-            "ref_element": 128,
-            "ref_atom_name_chars": 4 * 64,
+            "ref_element": 5,
+            "ref_atom_name_chars": 3 * 64,
         }
         self.linear_no_bias_ref_pos = LinearNoBias(
             in_features=3, out_features=self.c_atom, precision=torch.float32
@@ -657,7 +647,7 @@ class AtomAttentionEncoder(nn.Module):
             in_features=1, out_features=self.c_atompair
         )
 
-        if self.has_coords:
+        if self.has_s_z:
             # Line9
             self.layernorm_s = LayerNorm(self.c_s, create_offset=False)
             self.linear_no_bias_s = LinearNoBias(
@@ -707,13 +697,13 @@ class AtomAttentionEncoder(nn.Module):
             ),
         )
         self.atom_transformer = AtomTransformer(
-            n_blocks=n_blocks,
-            n_heads=n_heads,
-            c_atom=c_atom,
-            c_atompair=c_atompair,
-            n_queries=n_queries,
-            n_keys=n_keys,
-            blocks_per_ckpt=blocks_per_ckpt,
+            n_blocks=cfg.n_blocks,
+            n_heads=cfg.n_heads,
+            c_atom=cfg.c_atom,
+            c_atompair=cfg.c_atompair,
+            n_queries=cfg.n_queries,
+            n_keys=cfg.n_keys,
+            blocks_per_ckpt=cfg.blocks_per_ckpt,
         )
         self.linear_no_bias_q = LinearNoBias(
             in_features=self.c_atom, out_features=self.c_token
@@ -751,7 +741,7 @@ class AtomAttentionEncoder(nn.Module):
 
         """
 
-        if self.has_coords:
+        if self.has_s_z:
             assert r_l is not None
             assert s is not None
             assert z is not None
@@ -761,6 +751,12 @@ class AtomAttentionEncoder(nn.Module):
         # [..., N_atom, C_atom]
         batch_shape = input_feature_dict["ref_pos"].shape[:-2]
         N_atom = input_feature_dict["ref_pos"].shape[-2]
+        c_l = self.linear_no_bias_ref_charge(
+            # use arcsinh for ref_charge
+            torch.arcsinh(input_feature_dict["ref_charge"]).reshape(
+                *batch_shape, N_atom, 1
+            )
+        )
         c_l = self.linear_no_bias_ref_pos(
             input_feature_dict["ref_pos"]
         ) + self.linear_no_bias_ref_charge(
@@ -781,7 +777,7 @@ class AtomAttentionEncoder(nn.Module):
                     dim=-1,
                 ).to(dtype=c_l.dtype)
             )
-            c_l *= input_feature_dict["ref_mask"].reshape(*batch_shape, N_atom, 1)
+
         else:
             c_l = c_l + self.linear_no_bias_f(
                 torch.cat(
@@ -794,7 +790,6 @@ class AtomAttentionEncoder(nn.Module):
                     dim=-1,
                 ).to(dtype=c_l.dtype)
             )
-            c_l = c_l * input_feature_dict["ref_mask"].reshape(*batch_shape, N_atom, 1)
 
         # Line2-Line4: Embed offsets between atom reference positions
 
@@ -1013,3 +1008,219 @@ class AtomAttentionDecoder(nn.Module):
         r = self.linear_no_bias_out(self.layernorm_q(q))
 
         return r
+
+class RefPosEmbedder(nn.Module):
+    """
+    Implements Algorithm 5 in AF3
+    """
+
+    def __init__(
+        self,
+        c_atompair: int = 16,
+        c_atom: int = 128,
+        n_queries: int = 32,
+        n_keys: int = 128,
+    ) -> None:
+        """
+        Args:
+            has_coords (bool): whether the module input will contains coordinates (r_l).
+            c_token (int): token embedding dim.
+            c_atom (int, optional): atom embedding dim. Defaults to 128.
+            c_atompair (int, optional): atompair embedding dim. Defaults to 16.
+            c_s (int, optional):  single embedding dim. Defaults to 384.
+            c_z (int, optional): pair embedding dim. Defaults to 128.
+            n_blocks (int, optional): number of blocks in AtomTransformer. Defaults to 3.
+            n_heads (int, optionall): number of heads in AtomTransformer. Defaults to 4.
+            blocks_per_ckpt: number of AtomAttentionEncoder/AtomTransformer blocks in each activation checkpoint
+                Size of each chunk. A higher value corresponds to fewer
+                checkpoints, and trades memory for speed. If None, no checkpointing
+                is performed.
+        """
+        super(RefPosEmbedder, self).__init__()
+        self.c_atompair = c_atompair
+        self.n_queries = n_queries
+        self.n_keys = n_keys
+        self.c_atom = c_atom
+
+        self.input_feature = {
+            # "ref_pos": 3,
+            # "ref_charge": 1,
+            "ref_element": 5,
+            "ref_atom_name_chars": 3 * 64,
+        }
+        self.linear_no_bias_ref_charge = LinearNoBias(
+            in_features=1, out_features=self.c_atom
+        )
+        self.linear_no_bias_f = LinearNoBias(
+            in_features=sum(self.input_feature.values()), out_features=self.c_atom
+        )
+        self.linear_no_bias_d = LinearNoBias(
+            in_features=3, out_features=self.c_atompair, precision=torch.float32
+        )
+        self.linear_no_bias_invd = LinearNoBias(
+            in_features=1, out_features=self.c_atompair
+        )
+        self.linear_no_bias_v = LinearNoBias(
+            in_features=1, out_features=self.c_atompair
+        )
+        self.linear_no_bias_cl = LinearNoBias(
+            in_features=self.c_atom, out_features=self.c_atompair
+        )
+        self.linear_no_bias_cm = LinearNoBias(
+            in_features=self.c_atom, out_features=self.c_atompair
+        )
+        self.small_mlp = nn.Sequential(
+            nn.ReLU(),
+            LinearNoBias(
+                in_features=self.c_atompair,
+                out_features=self.c_atompair,
+                initializer="relu",
+            ),
+            nn.ReLU(),
+            LinearNoBias(
+                in_features=self.c_atompair,
+                out_features=self.c_atompair,
+                initializer="relu",
+            ),
+            nn.ReLU(),
+            LinearNoBias(
+                in_features=self.c_atompair,
+                out_features=self.c_atompair,
+                initializer="zeros",
+            ),
+        )
+    def forward(
+        self,
+        input_feature_dict: dict[str, Union[torch.Tensor, int, float, dict]],
+        inplace_safe: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Args:
+            input_feature_dict (dict[str, Union[torch.Tensor, int, float, dict]]): input meta feature dict
+            r_l (torch.Tensor, optional): noisy position.
+                [..., N_sample, N_atom, 3] if has_coords else None.
+            s (torch.Tensor, optional): single embedding.
+                [..., N_sample, N_token, c_s] if has_coords else None.
+            z (torch.Tensor, optional): pair embedding
+                [..., N_sample, N_token, N_token, c_z] if has_coords else None.
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: the output of AtomAttentionEncoder
+            a:
+                [..., (N_sample), N_token, c_token]
+            q_l:
+                [..., (N_sample), N_atom, c_atom]
+            c_l:
+                [..., (N_sample), N_atom, c_atom]
+            p_lm:
+                [..., (N_sample), N_atom, N_atom, c_atompair]
+
+        """
+        atom_to_token_idx = input_feature_dict["atom_to_token_idx"]
+        batch_shape = input_feature_dict["ref_pos"].shape[:-2]
+        N_atom = input_feature_dict["ref_pos"].shape[-2]
+
+        c_l = self.linear_no_bias_ref_charge(
+            # use arcsinh for ref_charge
+            torch.arcsinh(input_feature_dict["ref_charge"]).reshape(
+                *batch_shape, N_atom, 1
+            )
+        )
+
+        if inplace_safe:
+            c_l += self.linear_no_bias_f(
+                torch.cat(
+                    [
+                        input_feature_dict[name].reshape(
+                            *batch_shape, N_atom, self.input_feature[name]
+                        )
+                        for name in self.input_feature
+                    ],
+                    dim=-1,
+                ).to(dtype=c_l.dtype)
+            )
+        else:
+            c_l = c_l + self.linear_no_bias_f(
+                torch.cat(
+                    [
+                        input_feature_dict[name].reshape(
+                            *batch_shape, N_atom, self.input_feature[name]
+                        )
+                        for name in self.input_feature
+                    ],
+                    dim=-1,
+                ).to(dtype=c_l.dtype)
+            )
+
+        # Prepare tensors in dense trunks for local operations
+        q_trunked_list, k_trunked_list, pad_info = rearrange_qk_to_dense_trunk(
+            q=[input_feature_dict["ref_pos"], input_feature_dict["ref_space_uid"]],
+            k=[input_feature_dict["ref_pos"], input_feature_dict["ref_space_uid"]],
+            dim_q=[-2, -1],
+            dim_k=[-2, -1],
+            n_queries=self.n_queries,
+            n_keys=self.n_keys,
+            compute_mask=True,
+        )
+
+        # Compute atom pair feature
+        d_lm = (
+            q_trunked_list[0][..., None, :] - k_trunked_list[0][..., None, :, :]
+        )  # [..., n_blocks, n_queries, n_keys, 3]
+        v_lm = (
+            q_trunked_list[1][..., None].int() == k_trunked_list[1][..., None, :].int()
+        ).unsqueeze(
+            dim=-1
+        )  # [..., n_blocks, n_queries, n_keys, 1]
+        p_lm = (self.linear_no_bias_d(d_lm) * v_lm) * pad_info[
+            "mask_trunked"
+        ].unsqueeze(
+            dim=-1
+        )  # [..., n_blocks, n_queries, n_keys, C_atompair]
+
+        # Line5-Line6: Embed pairwise inverse squared distances, and the valid mask
+        if inplace_safe:
+            p_lm += (
+                self.linear_no_bias_invd(1 / (1 + (d_lm**2).sum(dim=-1, keepdim=True)))
+                * v_lm
+            )
+            p_lm += self.linear_no_bias_v(
+                v_lm.to(dtype=p_lm.dtype)
+            )  # not multipling v_lm
+        else:
+            p_lm = (
+                p_lm
+                + self.linear_no_bias_invd(
+                    1 / (1 + (d_lm**2).sum(dim=-1, keepdim=True))
+                )
+                * v_lm
+            )
+            p_lm = p_lm + self.linear_no_bias_v(
+                v_lm.to(dtype=p_lm.dtype)
+            )  # not multipling v_lm
+
+        # Add the combined single conditioning to the pair representation
+        c_l_q, c_l_k, _ = rearrange_qk_to_dense_trunk(
+            q=c_l,
+            k=c_l,
+            dim_q=-2,
+            dim_k=-2,
+            n_queries=self.n_queries,
+            n_keys=self.n_keys,
+            compute_mask=False,
+        )
+        if inplace_safe:
+            p_lm += self.linear_no_bias_cl(F.relu(c_l_q[..., None, :]))
+            p_lm += self.linear_no_bias_cm(F.relu(c_l_k[..., None, :, :]))
+            p_lm += self.small_mlp(p_lm)
+        else:
+            p_lm = (
+                p_lm
+                + self.linear_no_bias_cl(F.relu(c_l_q[..., None, :]))
+                + self.linear_no_bias_cm(F.relu(c_l_k[..., None, :, :]))
+            )  # [..., (N_sample), n_blocks, n_queries, n_keys, c_atompair]
+
+            # Run a small MLP on the pair activations
+            p_lm = p_lm + self.small_mlp(p_lm)
+
+        return p_lm
