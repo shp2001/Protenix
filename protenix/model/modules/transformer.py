@@ -624,14 +624,11 @@ class AtomAttentionEncoder(nn.Module):
         self.local_attention_method = "local_cross_attention"
 
         self.input_feature = {
-            # "ref_pos": 3,
+            "ref_charge": 1,
             "ref_element": 5,
             "ref_atom_name_chars": 3 * 64,
         }
 
-        self.linear_no_bias_ref_pos = LinearNoBias(
-            in_features=3, out_features=self.c_atom, precision=torch.float32
-        )  # use high precision for ref_pos
         self.linear_no_bias_f = LinearNoBias(
             in_features=sum(self.input_feature.values()), out_features=self.c_atom
         )
@@ -663,10 +660,6 @@ class AtomAttentionEncoder(nn.Module):
                 out_features=self.c_atompair,
                 initializer="zeros",
                 precision=torch.float32,
-            )
-            # Line11
-            self.linear_no_bias_r = LinearNoBias(
-                in_features=3, out_features=self.c_atom, precision=torch.float32
             )
 
         self.linear_no_bias_cl = LinearNoBias(
@@ -711,7 +704,6 @@ class AtomAttentionEncoder(nn.Module):
     def forward(
         self,
         input_feature_dict: dict[str, Union[torch.Tensor, int, float, dict]],
-        r_l: torch.Tensor = None,
         s: torch.Tensor = None,
         z: torch.Tensor = None,
         inplace_safe: bool = False,
@@ -749,8 +741,16 @@ class AtomAttentionEncoder(nn.Module):
         # [..., N_atom, C_atom]
         batch_shape = input_feature_dict["ref_pos"].shape[:-2]
         N_atom = input_feature_dict["ref_pos"].shape[-2]
-        c_l = self.linear_no_bias_ref_pos(
-            input_feature_dict["ref_pos"]
+        c_l = self.linear_no_bias_f(
+            torch.cat(
+                [
+                    input_feature_dict[name].reshape(
+                        *batch_shape, N_atom, self.input_feature[name]
+                    ).to(dtype=torch.float)
+                    for name in self.input_feature 
+                ],
+                dim=-1,
+            )
         )
         
         if inplace_safe:
@@ -835,7 +835,6 @@ class AtomAttentionEncoder(nn.Module):
         n_token = None
         if self.has_s_z:
             # Broadcast the single and pair embedding from the trunk
-            N_sample = r_l.size(-3)
             n_token = s.size(-2)
             c_l = c_l + broadcast_token_to_atom(
                 x_token=self.linear_no_bias_s(self.layernorm_s(s)),
@@ -855,7 +854,7 @@ class AtomAttentionEncoder(nn.Module):
 
             # Add the noisy positions
             # Different from paper!!
-            q_l = c_l + self.linear_no_bias_r(r_l) # [..., N_sample, N_atom, c_atom]
+            q_l = c_l
 
         else:
             q_l = c_l.clone()
@@ -888,7 +887,6 @@ class AtomAttentionEncoder(nn.Module):
         q_l = self.atom_transformer(
             q_l, c_l, p_lm, chunk_size=chunk_size
         )  # [..., (N_sample), N_atom, c_atom]
-        
         # Aggregate per-atom representation to per-token representation
         a = aggregate_atom_to_token(
             x_atom=F.relu(self.linear_no_bias_q(q_l)),
