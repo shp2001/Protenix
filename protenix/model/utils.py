@@ -479,3 +479,72 @@ def simple_merge_dict_list(dict_list: list[dict]) -> dict:
     for k, v in merged_dict.items():
         merged_dict[k] = np.concatenate(v)
     return merged_dict
+
+def aggregate_atom_to_token_2d(
+    x_atom: torch.Tensor,
+    atom_to_token_idx: torch.Tensor,
+    n_token: int = None,
+    reduce: str = "mean",
+) -> torch.Tensor:
+    """
+    Aggregate [..., N_atom, N_atom, d] --> [..., N_token, N_token, d] by atom_to_token_idx mapping.
+
+    Args:
+        x_atom: Tensor, shape [..., N_atom, N_atom, d]
+        atom_to_token_idx: LongTensor, shape [N_atom] or [B, N_atom]
+        n_token: int, number of tokens (output size for token dim). If None, will be inferred.
+        reduce: str, reduce method (sum, mean, etc.)
+
+    Returns:
+        Tensor, shape [..., N_token, N_token, d]
+    """
+    # Get shape
+    orig_shape = x_atom.shape
+    d = orig_shape[-1]
+    N_atom = orig_shape[-3]
+    batch_dims = orig_shape[:-3]
+    batch_size = int(torch.prod(torch.tensor(batch_dims))) if batch_dims else 1
+
+    # Reshape x_atom to (B, N_atom, N_atom, d)
+    x_reshape = x_atom.reshape(batch_size, N_atom, N_atom, d)
+
+    # Process atom_to_token_idx
+    if atom_to_token_idx.dim() == 1:
+        atom_to_token_idx_reshape = atom_to_token_idx.unsqueeze(0).expand(batch_size, N_atom)
+    elif atom_to_token_idx.dim() == 2:
+        if atom_to_token_idx.shape[0] == 1:
+            atom_to_token_idx_reshape = atom_to_token_idx.expand(batch_size, N_atom)
+        elif atom_to_token_idx.shape[0] == batch_size:
+            atom_to_token_idx_reshape = atom_to_token_idx
+        else:
+            raise ValueError(f"atom_to_token_idx shape mismatch: expected first dim = 1 or {batch_size}, but got {atom_to_token_idx.shape}")
+    else:
+        raise ValueError(f"atom_to_token_idx must be 1D or 2D, but got shape {atom_to_token_idx.shape}")
+
+    # Infer n_token if not given
+    if n_token is None:
+        n_token = int(atom_to_token_idx_reshape.max()) + 1
+
+    # First scatter: dim=1 (token_i)
+    idx_expand_1 = atom_to_token_idx_reshape.unsqueeze(2).unsqueeze(3).expand(-1, -1, N_atom, d)
+    out1 = scatter(
+        src=x_reshape,
+        index=idx_expand_1,
+        dim=1,
+        dim_size=n_token,
+        reduce=reduce,
+    )  # shape: (B, N_token, N_atom, d)
+
+    # Second scatter: dim=2 (token_j)
+    idx_expand_2 = atom_to_token_idx_reshape.unsqueeze(1).unsqueeze(3).expand(-1, n_token, N_atom, d)
+    out2 = scatter(
+        src=out1,
+        index=idx_expand_2,
+        dim=2,
+        dim_size=n_token,
+        reduce=reduce,
+    )  # shape: (B, N_token, N_token, d)
+
+    # Reshape back to original batch dims
+    final_shape = batch_dims + (n_token, n_token, d)
+    return out2.reshape(final_shape)
