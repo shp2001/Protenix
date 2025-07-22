@@ -28,7 +28,7 @@ from protenix.model.modules.primitives import (
     broadcast_token_to_local_atom_pair,
     rearrange_qk_to_dense_trunk,
 )
-from protenix.model.utils import (
+from Protenix.protenix.model.utils import (
     aggregate_atom_to_token,
     aggregate_atom_to_token_2d,
     broadcast_token_to_atom,
