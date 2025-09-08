@@ -30,7 +30,6 @@ from protenix.model.modules.primitives import (
 )
 from protenix.model.utils import (
     aggregate_atom_to_token,
-    aggregate_atom_to_token_2d,
     broadcast_token_to_atom,
     permute_final_dims,
 )
@@ -991,91 +990,3 @@ class AtomAttentionDecoder(nn.Module):
 
         return r
 
-class RefPosEmbedder(nn.Module):
-    """
-    Implements Algorithm 5 in AF3
-    """
-
-    def __init__(
-        self,
-        c_atompair: int = 16,
-        c_atom: int = 128,
-        n_queries: int = 32,
-        n_keys: int = 128,
-    ) -> None:
-        """
-        Args:
-            has_coords (bool): whether the module input will contains coordinates (r_l).
-            c_token (int): token embedding dim.
-            c_atom (int, optional): atom embedding dim. Defaults to 128.
-            c_atompair (int, optional): atompair embedding dim. Defaults to 16.
-            c_s (int, optional):  single embedding dim. Defaults to 384.
-            c_z (int, optional): pair embedding dim. Defaults to 128.
-            n_blocks (int, optional): number of blocks in AtomTransformer. Defaults to 3.
-            n_heads (int, optionall): number of heads in AtomTransformer. Defaults to 4.
-            blocks_per_ckpt: number of AtomAttentionEncoder/AtomTransformer blocks in each activation checkpoint
-                Size of each chunk. A higher value corresponds to fewer
-                checkpoints, and trades memory for speed. If None, no checkpointing
-                is performed.
-        """
-        super(RefPosEmbedder, self).__init__()
-        self.c_atompair = c_atompair
-        self.n_queries = n_queries
-        self.n_keys = n_keys
-        self.c_atom = c_atom
-
-
-        self.linear_no_bias_d = LinearNoBias(
-            in_features=3, out_features=self.c_atompair, precision=torch.float32
-        )
-        self.linear_no_bias_invd = LinearNoBias(
-            in_features=1, out_features=self.c_atompair
-        )
-        self.linear_no_bias_v = LinearNoBias(
-            in_features=1, out_features=self.c_atompair
-        )
-
-    def forward(
-        self,
-        input_feature_dict: dict[str, Union[torch.Tensor, int, float, dict]],
-        inplace_safe: bool = False,
-    ) -> torch.Tensor:
-        """
-        Simplified forward function without trunking.
-
-        Args:
-            input_feature_dict (dict): Must contain:
-                - ref_pos: [..., N_atom, 3]
-                - ref_space_uid: [..., N_atom]
-        Returns:
-            p_lm: [..., N_atom, N_atom, c_atompair]
-        """
-        atom_to_token_idx = input_feature_dict["atom_to_token_idx"]
-        ref_pos = input_feature_dict["ref_pos"]          # [..., N, 3]
-        ref_space_uid = input_feature_dict["ref_space_uid"]  # [..., N]
-
-        # Compute d_lm: difference vector between each atom pair
-        d_lm = ref_pos[..., :, None, :] - ref_pos[..., None, :, :]  # [..., N, N, 3]
-
-        # Compute v_lm: same space UID (binary mask)
-        v_lm = (ref_space_uid[..., :, None] == ref_space_uid[..., None, :]).unsqueeze(-1)  # [..., N, N, 1]
-
-        # Linear projection of d_lm if in same space, else masked
-        p_lm = self.linear_no_bias_d(d_lm) * v_lm  # [..., N, N, C_atompair]
-
-        # Additional features (inverse distance and UID match embedding)
-        inv_squared_dist = 1 / (1 + (d_lm ** 2).sum(dim=-1, keepdim=True))  # [..., N, N, 1]
-        if inplace_safe:
-            p_lm += self.linear_no_bias_invd(inv_squared_dist) * v_lm
-            p_lm += self.linear_no_bias_v(v_lm.to(dtype=p_lm.dtype))
-        else:
-            p_lm = p_lm + self.linear_no_bias_invd(inv_squared_dist) * v_lm
-            p_lm = p_lm + self.linear_no_bias_v(v_lm.to(dtype=p_lm.dtype))
-
-        p_lm = aggregate_atom_to_token_2d(
-            x_atom=p_lm,
-            atom_to_token_idx=atom_to_token_idx,
-            n_token=None,
-            reduce="mean",
-        )
-        return p_lm  # [..., N, N, C_atompair]
